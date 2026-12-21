@@ -554,12 +554,13 @@ void wgpuBufferUnmap(WGPUBuffer buffer) {
 
     // since we don't have memory mapping yet, we need to copy the mapped range back to the buffer before unmapping
     if (buffer->writable_range && (buffer->map_mode & WASI_WEBGPU_WEBGPU_GPU_MAP_MODE_WRITE)) {
+        wasi_webgpu_webgpu_gpu_size64_t range_size = buffer->writable_range->len;
         wasi_webgpu_webgpu_get_mapped_range_error_t err_set;
         bool success_set = wasi_webgpu_webgpu_method_gpu_buffer_get_mapped_range_set_with_copy(
             wasi_webgpu_webgpu_borrow_gpu_buffer(buffer->buffer),
             buffer->writable_range,
             &buffer->range_offset,
-            NULL, // copy in the whole mapped range
+            &range_size,
             &err_set
         );
 
