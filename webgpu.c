@@ -25,7 +25,7 @@ typedef struct WGPUBindGroupLayoutImpl {
     wasi_webgpu_webgpu_own_gpu_bind_group_layout_t bind_group_layout;
     uint32_t refCount;
 } WGPUBindGroupLayoutImpl;
-// A range from getMappedRange(), live until unmap.
+// A range from getMappedRange()
 typedef struct MappedView {
     // [start, end) of the buffer
     uint64_t start;
