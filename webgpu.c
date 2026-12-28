@@ -25,15 +25,22 @@ typedef struct WGPUBindGroupLayoutImpl {
     wasi_webgpu_webgpu_own_gpu_bind_group_layout_t bind_group_layout;
     uint32_t refCount;
 } WGPUBindGroupLayoutImpl;
+// A range from getMappedRange()
+typedef struct MappedView {
+    // [start, end) of the buffer
+    uint64_t start;
+    uint64_t end;
+    // the copy handed out
+    uint8_t* data;
+    // from wgpuBufferGetMappedRange, copied back on unmap
+    bool writable;
+} MappedView;
 typedef struct WGPUBufferImpl {
     wasi_webgpu_webgpu_own_gpu_buffer_t buffer;
     uint32_t refCount;
-    // live writable range, copied back on unmap
-    imports_list_u8_t* writable_range;
-    // live const range, only freed on unmap
-    uint8_t* const_range;
-    // offset of the live range
-    uint64_t range_offset;
+    MappedView* views;
+    size_t views_len;
+    size_t views_cap;
     wasi_webgpu_webgpu_gpu_map_mode_t map_mode;
 } WGPUBufferImpl;
 typedef struct WGPUCommandBufferImpl {
@@ -341,12 +348,11 @@ void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout bindGroupLayout) {
 }
 
 static void freeBufferRanges(WGPUBuffer buffer) {
-    free(buffer->const_range);
-    buffer->const_range = NULL;
-    if (!buffer->writable_range) return;
-    imports_list_u8_free(buffer->writable_range);
-    free(buffer->writable_range);
-    buffer->writable_range = NULL;
+    for (size_t i = 0; i < buffer->views_len; i++) free(buffer->views[i].data);
+    free(buffer->views);
+    buffer->views = NULL;
+    buffer->views_len = 0;
+    buffer->views_cap = 0;
 }
 
 void wgpuBufferDestroy(WGPUBuffer buffer) {
@@ -363,6 +369,29 @@ WGPUBufferMapState wgpuBufferGetMapState(WGPUBuffer buffer) {
     return bufferMapStateWasiToNative(state_wasi);
 }
 
+// Checks whether [offset, offset + size) overlaps a live view.
+// https://www.w3.org/TR/webgpu/#dom-gpubuffer-getmappedrange
+// > - [offset, offset + rangeSize) does not overlap another range in this.[[mapping]].views.
+static bool overlapsView(WGPUBuffer buffer, uint64_t offset, uint64_t size) {
+    if (size == 0) return false;
+    for (size_t i = 0; i < buffer->views_len; i++) {
+        MappedView view = buffer->views[i];
+        if (offset < view.end && view.start < offset + size) return true;
+    }
+    return false;
+}
+
+static void addView(WGPUBuffer buffer, MappedView view) {
+    if (buffer->views_len == buffer->views_cap) {
+        size_t cap = buffer->views_cap ? buffer->views_cap * 2 : 4;
+        MappedView* views = realloc(buffer->views, cap * sizeof *views);
+        if (!views) oom();
+        buffer->views = views;
+        buffer->views_cap = cap;
+    }
+    buffer->views[buffer->views_len++] = view;
+}
+
 // Non-NULL result for empty ranges, since NULL means failure.
 // https://github.com/webgpu-native/webgpu-headers/blob/main/doc/articles/BufferMapping.md#mapped-range-behavior
 // > Fail (return `NULL` or `WGPUStatus_Error`) [...]
@@ -375,9 +404,11 @@ void const* wgpuBufferGetConstMappedRange(WGPUBuffer buffer, size_t offset, size
     // > Fail (return `NULL` [...]) [...] if:
     // > - [...] (buffer is not mapped, [...])
     if (wgpuBufferGetMapState(buffer) != WGPUBufferMapState_Mapped) return NULL;
-
-    // TODO: support more than one live mapped range
-    if (buffer->writable_range || buffer->const_range) todo();
+    // > - There is any content-timeline error, as defined in the WebGPU specification for `getMappedRange()`, given the same buffer, offset, and size (buffer is not mapped, alignment constraints, overlaps, etc.)
+    // Overlaps are checked here, the host checks the rest.
+    // Views are within the buffer, so this reaches to its end for WGPU_WHOLE_MAP_SIZE.
+    uint64_t check_size = size == WGPU_WHOLE_MAP_SIZE ? UINT64_MAX - offset : size;
+    if (overlapsView(buffer, offset, check_size)) return NULL;
 
     wasi_webgpu_webgpu_gpu_size64_t offset_wasi = (wasi_webgpu_webgpu_gpu_size64_t)offset;
     wasi_webgpu_webgpu_gpu_size64_t size_wasi = (wasi_webgpu_webgpu_gpu_size64_t)size;
@@ -400,8 +431,12 @@ void const* wgpuBufferGetConstMappedRange(WGPUBuffer buffer, size_t offset, size
 
     if (range.len == 0) return &empty_range;
 
-    buffer->const_range = range.ptr;
-    buffer->range_offset = offset;
+    addView(buffer, (MappedView){
+        .start = offset,
+        .end = (uint64_t)offset + range.len,
+        .data = range.ptr,
+        .writable = false,
+    });
     return range.ptr;
 }
 
@@ -415,9 +450,6 @@ void* wgpuBufferGetMappedRange(WGPUBuffer buffer, size_t offset, size_t size) {
     // > - wgpuBufferGetMappedRange [...] is called, but the buffer is not mapped with @ref WGPUMapMode_Write.
     if (!(buffer->map_mode & WASI_WEBGPU_WEBGPU_GPU_MAP_MODE_WRITE)) return NULL;
 
-    // TODO: support more than one live mapped range
-    if (buffer->writable_range || buffer->const_range) todo();
-
     uint64_t buffer_size = wgpuBufferGetSize(buffer);
     uint64_t len = size == WGPU_WHOLE_MAP_SIZE && offset <= buffer_size ? buffer_size - offset : size;
     // The host is not called for this range, so its checks have to be done here.
@@ -429,24 +461,26 @@ void* wgpuBufferGetMappedRange(WGPUBuffer buffer, size_t offset, size_t size) {
     // > - offset + rangeSize ≤ this.[[mapping]].range[1].
     // TODO: check against the mapAsync range, not the whole buffer
     if (offset % 8 != 0 || len % 4 != 0 || offset > buffer_size || len > buffer_size - offset) return NULL;
+    // > - [offset, offset + rangeSize) does not overlap another range in this.[[mapping]].views.
+    if (overlapsView(buffer, offset, len)) return NULL;
 
     if (len > SIZE_MAX) return NULL;
 
     if (len == 0) return &empty_range;
 
-    imports_list_u8_t* mapping = malloc(sizeof(imports_list_u8_t));
-    if (!mapping) oom();
-
     // Start from zeros instead of the buffer's contents, to avoid reading write-mapped memory, which can be slow.
     // This deviates from the spec, but follows Emscripten.
     // https://dawn.googlesource.com/dawn/+/f71aade802862921933aa26ed83c9e15aa249ced/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js#1063
-    mapping->ptr = calloc((size_t)len, 1);
-    if (!mapping->ptr) oom();
-    mapping->len = (size_t)len;
+    uint8_t* data = calloc((size_t)len, 1);
+    if (!data) oom();
 
-    buffer->writable_range = mapping;
-    buffer->range_offset = offset;
-    return mapping->ptr;
+    addView(buffer, (MappedView){
+        .start = offset,
+        .end = offset + len,
+        .data = data,
+        .writable = true,
+    });
+    return data;
 }
 
 uint64_t wgpuBufferGetSize(WGPUBuffer buffer) {
@@ -552,14 +586,18 @@ WGPUFuture wgpuBufferMapAsync(
 void wgpuBufferUnmap(WGPUBuffer buffer) {
     if (!buffer) unreachable();
 
-    // since we don't have memory mapping yet, we need to copy the mapped range back to the buffer before unmapping
-    if (buffer->writable_range && (buffer->map_mode & WASI_WEBGPU_WEBGPU_GPU_MAP_MODE_WRITE)) {
-        wasi_webgpu_webgpu_gpu_size64_t range_size = buffer->writable_range->len;
+    // since we don't have memory mapping yet, we need to copy the mapped ranges back to the buffer before unmapping
+    for (size_t i = 0; i < buffer->views_len; i++) {
+        MappedView view = buffer->views[i];
+        if (!view.writable) continue;
+        imports_list_u8_t data = {.ptr = view.data, .len = (size_t)(view.end - view.start)};
+        wasi_webgpu_webgpu_gpu_size64_t range_offset = view.start;
+        wasi_webgpu_webgpu_gpu_size64_t range_size = view.end - view.start;
         wasi_webgpu_webgpu_get_mapped_range_error_t err_set;
         bool success_set = wasi_webgpu_webgpu_method_gpu_buffer_get_mapped_range_set_with_copy(
             wasi_webgpu_webgpu_borrow_gpu_buffer(buffer->buffer),
-            buffer->writable_range,
-            &buffer->range_offset,
+            &data,
+            &range_offset,
             &range_size,
             &err_set
         );
@@ -1083,8 +1121,9 @@ WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice device, WGPUBufferDescriptor const*
     if (!buffer_struct) oom();
     buffer_struct->buffer = buffer;
     buffer_struct->refCount = 1;
-    buffer_struct->writable_range = NULL;
-    buffer_struct->const_range = NULL;
+    buffer_struct->views = NULL;
+    buffer_struct->views_len = 0;
+    buffer_struct->views_cap = 0;
     buffer_struct->map_mode = descriptor && descriptor->mappedAtCreation ? WASI_WEBGPU_WEBGPU_GPU_MAP_MODE_WRITE : 0;
     return (WGPUBuffer)buffer_struct;
 }
